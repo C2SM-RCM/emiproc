@@ -34,3 +34,21 @@ def test_microhh_grid_infers_utm_crs() -> None:
     )
 
     assert grid.crs.to_epsg() == 32632
+
+
+def test_bbox_wgs84_covers_the_rotated_domain() -> None:
+    import geopandas as gpd
+
+    grid = MicroHHGrid(
+        xsize=300_000, ysize=200_000, itot=30, jtot=20, lon=14.46, lat=51.83
+    )
+
+    west, south, east, north = grid.bbox_wgs84
+
+    assert west < 14.46 < east and south < 51.83 < north
+    cells = gpd.GeoSeries(grid.cells_as_polylist, crs=grid.crs).to_crs(4326)
+    cell_west, cell_south, cell_east, cell_north = cells.total_bounds
+    assert west <= cell_west + 1e-9 and east >= cell_east - 1e-9
+    assert south <= cell_south + 1e-9 and north >= cell_north - 1e-9
+    # Not much larger than the domain itself.
+    assert (east - west) - (cell_east - cell_west) < 0.01

@@ -526,9 +526,7 @@ class RectilinearGrid(Grid):
             raise ValueError(
                 "Rectilinear grids require at least two centers on each axis."
             )
-        if np.any(np.diff(self.lon_range) <= 0) or np.any(
-            np.diff(self.lat_range) <= 0
-        ):
+        if np.any(np.diff(self.lon_range) <= 0) or np.any(np.diff(self.lat_range) <= 0):
             raise ValueError("Rectilinear grid centers must be strictly increasing.")
 
         def centers_to_bounds(centers: np.ndarray) -> np.ndarray:
@@ -627,9 +625,7 @@ class MicroHHGrid(RegularGrid):
         target_crs = pyproj.CRS.from_user_input(crs)
         if target_crs.is_geographic:
             raise ValueError("The MicroHH grid CRS must be projected and use metres.")
-        transformer = pyproj.Transformer.from_crs(
-            WGS84, target_crs, always_xy=True
-        )
+        transformer = pyproj.Transformer.from_crs(WGS84, target_crs, always_xy=True)
         reference_x, reference_y = transformer.transform(lon, lat)
 
         anchor_offsets: dict[str, tuple[float, float]] = {
@@ -676,6 +672,25 @@ class MicroHHGrid(RegularGrid):
     def y(self) -> np.ndarray:
         """MicroHH-local scalar-cell y coordinates."""
         return self.lat_range - self.y_offset
+
+    @property
+    def bbox_wgs84(self) -> BoundingBox:
+        """``(west, south, east, north)`` box in WGS84 covering the whole domain.
+
+        The projected domain is not aligned with longitude and latitude, so the
+        box is computed from the transformed outline of the domain. It can be
+        given as ``bbox`` to the inventory readers to crop them to the domain.
+        """
+        outline = gpd.GeoSeries(
+            [
+                box(self.xmin, self.ymin, self.xmax, self.ymax).segmentize(
+                    max(self.dx, self.dy)
+                )
+            ],
+            crs=self.crs,
+        ).to_crs(WGS84)
+        west, south, east, north = outline.total_bounds
+        return float(west), float(south), float(east), float(north)
 
 
 class HexGrid(Grid):

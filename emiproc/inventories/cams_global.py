@@ -7,13 +7,12 @@ model-specific export functions live in :mod:`emiproc.exports`.
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import datetime
 from os import PathLike
 from pathlib import Path
-from typing import Literal
-from warnings import warn
 
 import geopandas as gpd
 import numpy as np
@@ -33,6 +32,8 @@ from emiproc.profiles.temporal.profiles import MounthsProfile
 from emiproc.profiles.utils import ratios_dataarray_to_profiles
 from emiproc.utilities import SEC_PER_YR
 
+logger = logging.getLogger(__name__)
+
 CAMS_FLUX_UNIT = "kg m-2 s-1"
 
 #: One CAMS-GLOB-ANT file.
@@ -43,51 +44,15 @@ CAMSFiles = CAMSFile | Sequence[CAMSFile]
 #: files, or a mapping from the species (ex. ``"propene"``), file name or path.
 LumpingWeights = Mapping[str, float] | Iterable[float]
 
-DEFAULT_CORSO_SECTOR_MAPPING = {
-    "power": "ene",
-    "cement": "ind",
-    "iron&steel": "ind",
-    "syntheticfuel": "ref",
-}
-
-DEFAULT_CORSO_SUBSTANCE_MAPPING = {
-    "CH4": "ch4",
-    "CO": "co",
-    "CO2": "co2",
-    "CO2EXSC": "co2",
-    "CO2SC": "co2",
-    "NOX": "nox",
-    "SO2": "sox",
-    "SOX": "sox",
-}
-
-CorsoNegativePolicy = Literal["clip", "raise", "allow"]
-
+#: Equivalent CAMS substance labels, after removing everything but letters and
+#: digits and upper casing, ex. ``"CO2_ex_s_c"`` -> ``"CO2EXSC"``. The ANT
+#: files use the formula (``CO2_ex_s_c``, ``CO2_s_c``) and the SHIP files the
+#: name (``Carbon dioxide``, ``Carbon monoxide``).
 SUBSTANCE_ALIASES = {
-    "CARBONDIOXIDE": "CO2",
-    "CO2": "CO2",
     "CO2EXSC": "CO2",
     "CO2SC": "CO2",
+    "CARBONDIOXIDE": "CO2",
     "CARBONMONOXIDE": "CO",
-    "CO": "CO",
-    "NMVOC": "VOCs",
-    "NMVOCS": "VOCs",
-    "NONMETHANEVOC": "VOCs",
-    "NONMETHANEVOCS": "VOCs",
-    "OTHERVOC": "VOCs",
-    "OTHERVOCS": "VOCs",
-    "VOC": "VOCs",
-    "VOCS": "VOCs",
-    "VOCSALL": "VOCs",
-    "VOLATILEORGANICCOMPOUNDS": "VOCs",
-    "VOLATILEORGANICCOMPOUNDSALL": "VOCs",
-}
-
-VOC_COMPONENT_KEYS = {
-    "ISOPRENE",
-    "MONOTERPENE",
-    "MONOTERPENES",
-    *(key for key, canonical in SUBSTANCE_ALIASES.items() if canonical == "VOCs"),
 }
 
 
@@ -95,27 +60,6 @@ def _canonical_substance(substance: str) -> str:
     """Return a common name for equivalent CAMS substance labels."""
     normalized = re.sub(r"[^A-Z0-9]", "", substance.upper())
     return SUBSTANCE_ALIASES.get(normalized, substance.strip())
-
-
-def resolve_cams_substances(
-    substances: list[str],
-    override: str | None = None,
-) -> str:
-    """Resolve source labels to one order-independent aggregate substance."""
-    if override is not None:
-        return _canonical_substance(override)
-    canonical = [_canonical_substance(value) for value in substances]
-    if len(set(canonical)) == 1:
-        return canonical[0]
-    keys = {re.sub(r"[^A-Z0-9]", "", value.upper()) for value in substances}
-    if keys.issubset(VOC_COMPONENT_KEYS):
-        return "VOCs"
-    raise ValueError(
-        "Cannot sum CAMS inventories with different substances: "
-        + ", ".join(repr(value) for value in substances)
-        + ". Pass `substance=` only when these files intentionally form one "
-        "aggregate substance."
-    )
 
 
 def _infer_year(ds: xr.Dataset, path: Path) -> int:
@@ -319,17 +263,16 @@ class CAMSGlobal(Inventory):
     and the profiles, not ``monthly_flux``, so do not use it after the
     inventory has been transformed.
 
-    To combine this inventory with an explicit point-source database without
-    counting the same emissions twice, use
-    :py:func:`~emiproc.inventories.utils.merge_inventories_without_double_counting`
-    together with :py:data:`DEFAULT_CORSO_SECTOR_MAPPING` and
-    :py:data:`DEFAULT_CORSO_SUBSTANCE_MAPPING`.
+    To remove the emissions of an explicit point-source database that this
+    inventory already contains, use
+    :py:meth:`~emiproc.inventories.Inventory.subtract`, for CORSO together with
+    :py:data:`~emiproc.inventories.corso.CORSO_TO_CAMS_CATEGORIES` and
+    :py:data:`~emiproc.inventories.corso.CORSO_TO_CAMS_SUBSTANCES`.
     """
 
     grid: RegularGrid | RectilinearGrid
     monthly_flux: xr.DataArray
     category_descriptions: dict[str, str]
-    time_bounds: np.ndarray
     #: Molar mass of the substance in g/mol, from the ``molecular_weight``
     #: attribute of the CAMS variables, or None when the file has none.
     molecular_weight: float | None
@@ -450,16 +393,8 @@ class CAMSGlobal(Inventory):
                     interval_starts[:-1]
                     + (interval_starts[1:].values - interval_starts[:-1].values) / 2
                 )
-                self.time_bounds = np.column_stack(
-                    [interval_starts[:-1].values, interval_starts[1:].values]
-                )
             else:
-                selected_day = datetime(date.year, date.month, date.day)
                 time_coordinates = pd.DatetimeIndex([date])
-                self.time_bounds = np.asarray(
-                    [[selected_day, selected_day + timedelta(days=1)]],
-                    dtype="datetime64[ns]",
-                )
 
             monthly = xr.concat(
                 [ds[var].expand_dims(category=[var]) for var in selected],
@@ -520,11 +455,6 @@ class CAMSGlobal(Inventory):
         )
 
 
-def _summation_variable(nc_file: CAMSFile) -> str:
-    """Select the one flux variable used when summing multiple files."""
-    return select_cams_global_variable(nc_file)
-
-
 def _validate_summation_compatibility(
     reference: CAMSGlobal,
     other: CAMSGlobal,
@@ -555,11 +485,13 @@ def _grids_match(reference: CAMSGlobal, other: CAMSGlobal) -> bool:
     )
 
 
-def _remap_flux_to_inventory_grid(
-    source: CAMSGlobal,
-    target: CAMSGlobal,
-) -> np.ndarray:
-    """Conservatively remap one selected CAMS field to another CAMS grid."""
+def _flux_on_grid(source: CAMSGlobal, target: CAMSGlobal) -> np.ndarray:
+    """Return the ``(time, category, cell)`` fluxes of ``source`` on the grid of
+    ``target``, conservatively remapped when the grids differ."""
+    values = source.monthly_flux.values.astype(np.float64)
+    if _grids_match(target, source):
+        return values
+
     from emiproc.regrid import get_weights_mapping, weights_remap
 
     source_shapes = source.grid.gdf.geometry.to_crs(WGS84_NSIDC).reset_index(drop=True)
@@ -567,23 +499,18 @@ def _remap_flux_to_inventory_grid(
     source_areas = source_shapes.area.to_numpy()
     target_areas = target_shapes.area.to_numpy()
     mapping = get_weights_mapping(
-        None,
-        source_shapes,
-        target_shapes,
-        loop_over_inv_objects=False,
+        None, source_shapes, target_shapes, loop_over_inv_objects=False
     )
-    remapped = np.empty(
-        (source.monthly_flux.sizes["time"], len(target.grid)),
-        dtype=np.float64,
-    )
-    for time_index in range(source.monthly_flux.sizes["time"]):
-        source_flux = source.monthly_flux.isel(time=time_index, category=0).values
-        target_rate = weights_remap(
-            mapping,
-            source_flux * source_areas,
-            len(target.grid),
-        )
-        remapped[time_index] = target_rate / target_areas
+    n_time, n_category, _ = values.shape
+    remapped = np.empty((n_time, n_category, len(target.grid)), dtype=np.float64)
+    for time_index in range(n_time):
+        for category_index in range(n_category):
+            rate = weights_remap(
+                mapping,
+                values[time_index, category_index] * source_areas,
+                len(target.grid),
+            )
+            remapped[time_index, category_index] = rate / target_areas
     return remapped
 
 
@@ -632,93 +559,127 @@ def read_cams_global(
     date: datetime | None = None,
     lumping_weights: LumpingWeights | None = None,
     lumped_molecular_weight: float | None = None,
+    molecular_weight: float | None = None,
 ) -> CAMSGlobal:
-    """Read one or several CAMS-GLOB-ANT files as a single inventory.
+    """Read one or several CAMS-GLOB files as a single inventory.
 
-    A single path (not in a sequence) behaves exactly like
-    :py:class:`CAMSGlobal`, keeping the standard variable selection.
-    A sequence always takes the summation path, even with one element.
+    A single path behaves exactly like :py:class:`CAMSGlobal`, unless
+    ``molecular_weight`` or ``lumping_weights`` is given.
 
-    For several paths, the ``sum`` variable is selected from each file when it
-    is present, and otherwise the file must contain exactly one data variable.
-    Those single-variable fluxes are summed after checking that the files
-    describe the same time interval, which makes ``variables`` meaningless and
-    therefore rejected. Files that are not on the same grid are conservatively
-    remapped onto the finest of the input grids before being summed.
+    Several paths are summed **per sector**: each file is read with its sector
+    variables, and the result holds the union of the sectors, a sector missing
+    in a file counting as zero. For example the two CO2 files
+    (``co2-excl-short`` and ``co2-short-cycle``) give one CO2 inventory with
+    the sectors ``ene``, ``ind``, ..., so that point sources can still be
+    subtracted per sector. A file without sector variables (ex. CAMS-GLOB-BIO,
+    ``emiss_bio``) contributes its single variable as its own category. Files
+    on different grids are conservatively remapped onto the finest of the
+    input grids before being summed.
 
-    :arg nc_files: One path, or a sequence of paths, to CAMS-GLOB-ANT files.
+    :arg nc_files: One path, or a sequence of paths, to CAMS-GLOB files.
     :arg variables: Sector variables to import, only for a single file.
     :arg bbox: Optional ``(west, south, east, north)`` bounding box in WGS84.
     :arg substance: Optional species name, normally inferred from the metadata.
+        Several files must describe the same substance, otherwise it must be
+        given (ex. ``"VOCs"`` for lumped VOC species).
     :arg date: Selects the matching month of a monthly inventory, or the exact
         day of a daily one. It must be given for inputs that do not contain 12
         monthly time steps.
     :arg lumping_weights: Optional molar weights to lump the files into one
         surrogate species. Each file is converted to moles with the
-        ``molecular_weight`` attribute of its variable, multiplied by its
+        ``molecular_weight`` attribute of its variables, multiplied by its
         weight and summed, and the sum is converted back to mass with
         ``lumped_molecular_weight``. Either one weight per file, in the order
         of ``nc_files``, or a mapping from the species of the file name
         (ex. ``"propene"`` for ``CAMS-GLOB-ANT_v6.2_propene_2023.nc``), the
         file name or the file path to its weight. Without weights the files
         are summed by mass.
-    :arg lumped_molecular_weight: Molar mass (g/mol) of the lumped species,
-        used to convert the weighted moles back to ``kg``. By default the
-        molar mass of the file with a weight of exactly 1 is used, which is the
-        reference species when the weights are relative rate constants.
+    :arg lumped_molecular_weight: Molar mass (g/mol) of the lumped species.
+        By default the molar mass of the file with a weight of exactly 1 is
+        used, which is the reference species when the weights are relative
+        rate constants.
+    :arg molecular_weight: Optional molar mass (g/mol) in which the emissions
+        are to be expressed. Each file is converted from the molar mass given
+        by the ``molecular_weight`` attribute of its variables, which conserves
+        the moles. CAMS-GLOB-ANT gives NOx as NO (30 g/mol), so
+        ``molecular_weight=46`` converts it to NO2 equivalent mass, the
+        convention of the CORSO point sources. Files without the attribute
+        (ex. CAMS-GLOB-SHIP) are assumed to be expressed with that molar mass
+        already: they are not changed and a warning is logged. Not to be
+        combined with ``lumping_weights``, use ``lumped_molecular_weight``.
 
-    :return: The inventory holding the summed emissions.
+    :return: The inventory holding the summed emissions. Its
+        ``molecular_weight`` is the one requested or, without conversion, the
+        one the files agree on (None when they disagree or give none).
     """
-    if lumping_weights is not None and isinstance(nc_files, (str, PathLike)):
-        nc_files = [nc_files]
     if lumped_molecular_weight is not None and lumping_weights is None:
         raise ValueError("`lumped_molecular_weight` requires `lumping_weights`.")
-    if isinstance(nc_files, (str, PathLike)):
-        return CAMSGlobal(
-            nc_files,
-            variables=variables,
-            bbox=bbox,
-            substance=substance,
-            date=date,
+    if molecular_weight is not None and lumping_weights is not None:
+        raise ValueError(
+            "`molecular_weight` cannot be combined with `lumping_weights`. Use"
+            " `lumped_molecular_weight` for the molar mass of the lumped species."
         )
-
-    paths = [Path(path) for path in nc_files]
+    single = isinstance(nc_files, (str, PathLike))
+    paths = [Path(nc_files)] if single else [Path(path) for path in nc_files]
     if not paths:
         raise ValueError("At least one CAMS inventory file must be provided.")
-    if variables is not None:
+    if variables is not None and not single:
         raise ValueError(
-            "`variables` cannot be provided when the files are given as a"
-            " sequence, because the summation variable is selected from each"
-            " file. Pass a single path to choose the variables yourself."
+            "`variables` can only be given for a single file. Several files are"
+            " summed over all their sectors."
         )
 
     inventories = [
-        CAMSGlobal(
-            path,
-            variables=[_summation_variable(path)],
-            bbox=bbox,
-            substance=substance,
-            date=date,
-        )
+        CAMSGlobal(path, variables=variables, bbox=bbox, substance=substance, date=date)
         for path in paths
     ]
-    temporal_reference = inventories[0]
+    if single and lumping_weights is None and molecular_weight is None:
+        return inventories[0]
     for path, inventory in zip(paths[1:], inventories[1:]):
-        _validate_summation_compatibility(temporal_reference, inventory, path)
+        _validate_summation_compatibility(inventories[0], inventory, path)
 
-    aggregate_substance = resolve_cams_substances(
-        [inventory.source_substance_name for inventory in inventories],
-        override=substance,
-    )
-    reference = min(
-        inventories,
-        key=lambda inventory: float(np.median(inventory.grid.cell_areas)),
-    )
+    if substance is not None:
+        substance_name = _canonical_substance(substance)
+    else:
+        names = sorted({inventory.substance_name for inventory in inventories})
+        if len(names) != 1:
+            raise ValueError(
+                f"Cannot sum CAMS files of different substances {names}. Pass"
+                " `substance=` when the files intentionally form one aggregate"
+                " substance (ex. 'VOCs')."
+            )
+        substance_name = names[0]
+
     # Scale factor of each file applied before summation: 1 for a sum by mass,
+    # kg -> mol -> kg of another molar mass for a change of the mass basis,
     # or kg -> mol -> weighted mol -> kg of the lumped species.
-    if lumping_weights is None:
+    converted_files = 0
+    if lumping_weights is None and molecular_weight is None:
         weights = None
         scale_factors = [1.0] * len(inventories)
+        # The molar mass the files agree on. A sum by mass of different
+        # species has none, and files without the attribute do not tell.
+        stated = {
+            inventory.molecular_weight
+            for inventory in inventories
+            if inventory.molecular_weight is not None
+        }
+        molecular_weight = stated.pop() if len(stated) == 1 else None
+    elif lumping_weights is None:
+        weights = None
+        scale_factors = []
+        for path, inventory in zip(paths, inventories):
+            if inventory.molecular_weight is None:
+                logger.warning(
+                    "%s has no 'molecular_weight' attribute, it is assumed to be"
+                    " expressed with %g g/mol already and is not converted.",
+                    path.name,
+                    molecular_weight,
+                )
+                scale_factors.append(1.0)
+                continue
+            scale_factors.append(molecular_weight / inventory.molecular_weight)
+            converted_files += scale_factors[-1] != 1.0
     else:
         weights = _resolve_lumping_weights(paths, lumping_weights)
         missing = [
@@ -744,107 +705,92 @@ def read_cams_global(
                     " `lumped_molecular_weight=` (g/mol)."
                 )
             lumped_molecular_weight = reference_weights.pop()
+        molecular_weight = lumped_molecular_weight
         scale_factors = [
             weight * lumped_molecular_weight / inventory.molecular_weight
             for weight, inventory in zip(weights, inventories)
         ]
 
-    summed_values = np.zeros(
-        (reference.monthly_flux.sizes["time"], len(reference.grid)),
+    reference = min(
+        inventories,
+        key=lambda inventory: float(np.median(inventory.grid.cell_areas)),
+    )
+    categories: list[str] = []
+    descriptions: dict[str, str] = {}
+    for inventory in inventories:
+        for category in inventory.monthly_flux["category"].values.astype(str):
+            if category not in categories:
+                categories.append(category)
+                descriptions[category] = inventory.category_descriptions.get(
+                    category, category
+                )
+    position = {category: index for index, category in enumerate(categories)}
+
+    summed = np.zeros(
+        (reference.monthly_flux.sizes["time"], len(categories), len(reference.grid)),
         dtype=np.float64,
     )
     remapped_files = 0
     for inventory, scale_factor in zip(inventories, scale_factors):
-        if _grids_match(reference, inventory):
-            values = inventory.monthly_flux.isel(category=0).values.astype(np.float64)
-        else:
-            values = _remap_flux_to_inventory_grid(inventory, reference)
+        if not _grids_match(reference, inventory):
             remapped_files += 1
-        summed_values += scale_factor * values
+        values = _flux_on_grid(inventory, reference)
+        for index, category in enumerate(
+            inventory.monthly_flux["category"].values.astype(str)
+        ):
+            summed[:, position[category]] += scale_factor * values[:, index]
 
-    reference.monthly_flux = (
-        reference.monthly_flux.isel(category=[0])
-        .assign_coords(category=["sum"])
-        .astype(np.float64)
-    )
-    reference.monthly_flux.data = summed_values[:, None, :]
-    reference.substance_name = aggregate_substance
-    reference.monthly_flux.attrs.update(
-        {
-            "long_name": (
-                f"summed {reference.substance_name} emission flux for selected "
-                "time intervals"
-            ),
+    reference.monthly_flux = xr.DataArray(
+        summed,
+        dims=("time", "category", "cell"),
+        coords={
+            "time": reference.monthly_flux["time"].values,
+            "category": categories,
+            "cell": reference.monthly_flux["cell"].values,
+        },
+        attrs={
+            "long_name": f"summed {substance_name} emission flux",
+            "units": CAMS_FLUX_UNIT,
             "summed_input_files": len(paths),
-        }
+        },
     )
-    reference.category_descriptions = {
-        "sum": f"Sum of {len(paths)} CAMS global inventory files"
-    }
-    reference.name = f"CAMS_GLOBAL_SUM_{len(paths)}_FILES"
+    reference.substance_name = substance_name
+    reference.category_descriptions = descriptions
+    reference.molecular_weight = molecular_weight
+    reference.name = f"CAMS_GLOBAL_{substance_name}_{len(paths)}_FILES"
     reference.source_files = [str(path) for path in paths]
-    reference.source_file_metadata = [
-        (
-            f"{path}: variable={inventory.selected_variables[0]}, "
-            f"source_substance={inventory.source_substance_name}"
-            + (
-                ""
-                if weights is None
-                else f", molecular_weight={inventory.molecular_weight:g},"
-                f" lumping_weight={weight:g}"
-            )
-        )
-        for path, inventory, weight in zip(
-            paths, inventories, weights or [None] * len(paths)
-        )
-    ]
     if weights is None:
-        # A sum by mass of different species has no molar mass.
-        molecular_weights = {inventory.molecular_weight for inventory in inventories}
-        reference.molecular_weight = (
-            molecular_weights.pop() if len(molecular_weights) == 1 else None
-        )
-        reference.history.append(f"Summed {len(paths)} CAMS global inventory files")
+        reference.history.append(f"Summed {len(paths)} CAMS files per sector")
+        if converted_files:
+            reference.history.append(
+                f"Converted {converted_files} CAMS files to {molecular_weight:g}"
+                " g/mol equivalent mass"
+            )
     else:
-        reference.molecular_weight = lumped_molecular_weight
         reference.monthly_flux.attrs.update(
             {"molecular_weight": lumped_molecular_weight, "lumped_by_moles": 1}
         )
         reference.history.append(
-            f"Lumped {len(paths)} CAMS global inventory files by moles with"
-            f" weights, as {lumped_molecular_weight:g} g/mol"
+            f"Lumped {len(paths)} CAMS files per sector by moles with weights,"
+            f" as {lumped_molecular_weight:g} g/mol"
         )
     if remapped_files:
         reference.history.append(
-            f"Conservatively remapped {remapped_files} input files to the "
-            "finest CAMS source grid before summation"
+            f"Conservatively remapped {remapped_files} input files to the finest"
+            " CAMS source grid before summation"
         )
 
     reference._rebuild_derived_data()
     return reference
 
 
-CAMS_GLOBAL = CAMSGlobal
-
-# Compatibility aliases for the former inventory name.
-CAMSGlobAnt = CAMSGlobal
-CAMS_GLOB_ANT = CAMSGlobal
-
-
 __all__ = [
     "CAMSFile",
     "CAMSFiles",
     "CAMSGlobal",
-    "CAMS_GLOBAL",
-    "CAMSGlobAnt",
-    "CAMS_GLOB_ANT",
     "CAMS_FLUX_UNIT",
     "LumpingWeights",
-    "DEFAULT_CORSO_SECTOR_MAPPING",
-    "DEFAULT_CORSO_SUBSTANCE_MAPPING",
     "SUBSTANCE_ALIASES",
-    "VOC_COMPONENT_KEYS",
     "read_cams_global",
-    "resolve_cams_substances",
     "select_cams_global_variable",
 ]

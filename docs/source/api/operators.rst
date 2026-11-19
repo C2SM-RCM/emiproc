@@ -9,10 +9,6 @@ Inventory Operators
 
 .. autofunction:: emiproc.inventories.utils.combine_inventories
 
-.. autofunction:: emiproc.inventories.utils.subtract_inventories
-
-.. autofunction:: emiproc.inventories.utils.merge_inventories_without_double_counting
-
 .. autofunction:: emiproc.inventories.utils.scale_inventory
 
 .. autofunction:: emiproc.inventories.utils.get_total_emissions
@@ -31,36 +27,18 @@ gridded inventory and a database of the large point sources it contains.
 Adding them with :py:func:`~emiproc.inventories.utils.add_inventories` would
 count those sources twice.
 
-:py:func:`~emiproc.inventories.utils.subtract_inventories` removes the
-emissions of one inventory from another. The inventory to remove is remapped
-onto the grid of the target first, so point, shaped and gridded sources are all
-supported::
+:py:meth:`~emiproc.inventories.Inventory.subtract` removes the emissions of
+one inventory from another, in place. The inventory to remove is remapped onto
+the grid of the target first, so point, shaped and gridded sources are all
+supported. The emissions before the first subtraction are kept in
+``gdf_original``::
 
-    from emiproc.inventories.utils import subtract_inventories
+    gridded_inv.subtract(point_sources_inv, category_mapping={"power": "ene"})
+    gridded_inv.gdf_original  # before
+    gridded_inv.gdf           # after, used by remapping and exporting
 
-    only_the_rest = subtract_inventories(
-        gridded_inv,
-        point_sources_inv,
-        category_mapping={"power": "ene"},
-    )
-
-:py:func:`~emiproc.inventories.utils.merge_inventories_without_double_counting`
-does the whole job: it subtracts the detailed inventory and then adds it back
-at its own resolution, so the total emissions are unchanged while the detailed
-sources keep their geometry and their profiles::
-
-    from emiproc.inventories.utils import (
-        merge_inventories_without_double_counting,
-    )
-
-    combined = merge_inventories_without_double_counting(
-        gridded_inv,
-        point_sources_inv,
-        category_mapping={"power": "ene"},
-    )
-
-Both are not aggregative but they do read the emission values, so apply them
-**before** :py:func:`~emiproc.inventories.utils.group_categories` or
+It reads the emission values, so apply it **before**
+:py:func:`~emiproc.inventories.utils.group_categories` or
 :py:func:`~emiproc.regrid.remap_inventory`, while the categories of the two
 inventories can still be matched.
 
@@ -69,10 +47,48 @@ The subtraction works on the annual emissions of
 but the emissions removed from each time step follow the temporal profile of
 the target inventory. When the detailed sources exceed what the target holds in
 a cell, ``negative_policy`` decides whether the residual is clipped to zero
-(the default, with a warning), rejected, or kept negative. The returned
-inventory carries a ``subtraction_summary`` comparing what was requested with
-what was actually removed, which is the way to check that clipping did not
-silently lose emissions.
+(the default, with a warning), rejected, or kept negative.
+``subtraction_summary`` compares what was requested with what was actually
+removed and lists the clipped cells.
+
+Two inventories rarely agree on the cell and on the size of every source, so
+that a cell-by-cell subtraction leaves a part of the detailed sources in the
+target. Two options, both for ``negative_policy="clip"``, deal with it::
+
+    gridded_inv.subtract(
+        point_sources_inv,
+        category_mapping={"power": "ene"},
+        search_radius=15.0,     # km
+        spread_remainder=True,
+    )
+
+* ``search_radius`` takes what the cell of a source does not hold from the same
+  category in the nearest cells within that distance. It is meant for sources
+  that the target holds in a neighbouring cell and leaves everything else
+  untouched.
+* ``spread_remainder`` removes what is still missing from the same category
+  over the whole grid, in proportion to the remaining emissions. The total of
+  the category then decreases by exactly the detailed sources, as long as it
+  holds enough. It is meant for inventories that agree on the total of a
+  category but not on its distribution, and it lowers all the remaining
+  emissions of the category, also far away from the sources.
+
+``subtraction_summary`` reports how much each of them removed in
+``removed_from_neighbours_kg_y`` and ``removed_by_spreading_kg_y``.
+
+:py:func:`~emiproc.plots.plot_subtraction` and
+:py:func:`~emiproc.plots.plot_emission_field` show the field before and after
+the subtraction and the emissions removed, optionally with the point sources
+and the affected cells outlined::
+
+    from emiproc.plots import plot_subtraction
+
+    plot_subtraction(gridded_inv, "CO2", difference=True,
+                     point_sources=point_sources_inv, mark_cells="clipped")
+
+.. autofunction:: emiproc.plots.plot_subtraction
+
+.. autofunction:: emiproc.plots.plot_emission_field
 
 Profiles Operators 
 ------------------

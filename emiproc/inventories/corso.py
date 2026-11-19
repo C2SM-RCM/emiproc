@@ -18,7 +18,7 @@ from scipy.spatial.distance import squareform
 from shapely.geometry import Point
 
 from emiproc.grids import WGS84
-from emiproc.inventories import Inventory
+from emiproc.inventories.point_sources import PointSourceInventory
 from emiproc.profiles.temporal.composite import CompositeTemporalProfiles
 from emiproc.profiles.temporal.profiles import (
     DailyProfile,
@@ -149,10 +149,12 @@ class CorsoEmissions:
         lat = self.df_emiss.latitude
         lon = self.df_emiss.longitude
 
+        inside_lat = (lat > lat_min) & (lat < lat_max)
         if lon_min < lon_max:
-            mask = (lon > lon_min) & (lon < lon_max) & (lat > lat_min) & (lat < lat_max)
+            mask = (lon > lon_min) & (lon < lon_max) & inside_lat
         else:
-            mask = (lon > lon_min) | (lon < lon_max) & (lat > lat_min) & (lat < lat_max)
+            # The box crosses the dateline.
+            mask = ((lon > lon_min) | (lon < lon_max)) & inside_lat
         if min_emission is not None:
             mask &= emission_mask
 
@@ -179,7 +181,9 @@ class CorsoEmissions:
         Args:
             emission_id: Catalogue index identifying the point source.
             specie: Species prefix used by the catalogue's ``*_kty`` column.
-            dates: Dates and times for which to calculate emissions.
+            dates: Dates and times for which to calculate emissions, in local
+                standard time (no daylight saving time), as the CORSO
+                temporal profiles are defined in local time.
             interpolate_month: Whether to interpolate monthly profile values.
 
         Returns:
@@ -211,7 +215,10 @@ class CorsoEmissions:
         Args:
             emission_id: Catalogue index identifying the point source.
             specie: Species prefix used by the catalogue's ``*_kty`` column.
-            requested_date: Full-hour date and time for the calculation.
+            requested_date: Full-hour date and time for the calculation, in
+                local standard time (no daylight saving time). The CORSO
+                hourly, weekly and monthly profiles are defined in local time,
+                so convert UTC model times first (UTC + local offset).
             interpolate_month: Whether to interpolate monthly profile values.
 
         Returns:
@@ -229,7 +236,8 @@ class CorsoEmissions:
             raise ValueError("Only full hours are supported for now")
 
         # Month, weekday, and hour as integers.
-        # 0 = Januari and 0 = Monday, 0 = 00:00 UTC.
+        # 0 = January and 0 = Monday, 0 = 00:00 local time (CORSO README:
+        # hourly factors are expressed in local time).
         index_month = requested_date.month - 1
         index_day = requested_date.weekday()
         index_hour = requested_date.hour
@@ -463,62 +471,54 @@ class CorsoEmissions:
         return 2 * 6_371_000 * np.arcsin(np.sqrt(np.clip(haversine, 0, 1)))
 
 
-if __name__ == "__main__":
-    """
-    Just for testing..
-    """
-    import matplotlib.pyplot as plt
+#: Maps the CORSO sectors to the CAMS-GLOB-ANT sector variables, for
+#: :py:meth:`~emiproc.inventories.Inventory.subtract`.
+CORSO_TO_CAMS_CATEGORIES = {
+    "power": "ene",
+    "cement": "ind",
+    "iron&steel": "ind",
+    "syntheticfuel": "ref",
+}
 
-    plt.close("all")
+#: Maps the CORSO substances to the CAMS-GLOB-ANT substance names. CO2, CO and
+#: CH4 have the same name in both and need no mapping.
+CORSO_TO_CAMS_SUBSTANCES = {
+    "NOX": "NOx",
+    "SOX": "SO2",
+}
 
-    e = CorsoEmissions("/home/scratch1/bart/emissions/corso")
-    e.filter_emissions(4, 5, 50, 51)
-
-    row = e.df_emiss.iloc[4]
-    name = row.name
-
-    dates = pd.date_range("2020-01-01T00:00", "2020-04-01T00:00", freq="1h")
-
-    em1 = e.get_emission_tser(name, "co2", dates, interpolate_month=True)
-    em2 = e.get_emission_tser(name, "co2", dates, interpolate_month=False)
-
-    plt.figure(figsize=(6, 5), layout="constrained")
-
-    plt.subplot(211)
-    plt.title("Linear interpolation monthly values", loc="left")
-    plt.plot(dates, em1)
-
-    plt.subplot(212)
-    plt.title("NN interpolation monthly values", loc="left")
-    plt.plot(dates, em2)
+#: Catalogue columns pointing to the CORSO temporal and vertical profiles.
+_PROFILE_COLUMNS = ["ID_MonthFact", "ID_WeekFact", "ID_HourFact", "ID_VertProf"]
+#: Catalogue columns kept in :py:attr:`CorsoInventory.sources`.
+_METADATA_COLUMNS = ["sector", "fuel", "ISO3", *_PROFILE_COLUMNS]
 
 
-__all__ = ["CorsoEmissions", "interp_monthly_values"]
-
-
-class CorsoInventory(Inventory):
+class CorsoInventory(PointSourceInventory):
     """The CORSO point-source emission inventory.
 
     The emissions are read from the CORSO catalogue CSV files and stored as
     point sources in :py:attr:`~emiproc.inventories.Inventory.gdfs`, one
     :py:class:`geopandas.GeoDataFrame` per CORSO sector, with the emissions
-    converted to ``kg/y``.
-
-    Being a regular :py:class:`~emiproc.inventories.Inventory`, it can be used
-    with any emiproc operator or exporter. In particular it is meant to be
-    combined with a coarser inventory through
-    :py:func:`~emiproc.inventories.utils.merge_inventories_without_double_counting`
-    so that the point sources are not counted twice.
+    converted to ``kg/y``. As a
+    :py:class:`~emiproc.inventories.point_sources.PointSourceInventory`, every
+    source keeps its catalogue ID, and :py:attr:`sources` holds its plant
+    name, sector, fuel, country and profile IDs. Single plants can therefore
+    be scaled to observations with :py:meth:`scale_plant`.
 
     The hourly, weekly and monthly CORSO profiles are combined into temporal
     profiles and the vertical profiles are read as well. As emiproc stores
     profiles per category and substance rather than per source, the profiles
-    of the individual sources are combined using their emissions as weights.
-    Use :py:class:`CorsoEmissions` directly if you need the profile of one
-    specific source.
+    of the sources are combined using their (scaled) emissions as weights.
+    The per source time series, scaled like the inventory, are given by
+    :py:meth:`get_emission`, :py:meth:`get_emission_tser` and
+    :py:meth:`get_profile`.
+
+    To remove the CORSO sources from a gridded inventory that already contains
+    them, use :py:meth:`~emiproc.inventories.Inventory.subtract` with
+    :py:data:`CORSO_TO_CAMS_CATEGORIES` and :py:data:`CORSO_TO_CAMS_SUBSTANCES`.
 
     :arg csv_path: Directory containing the CORSO CSV files, or an already
-        created :py:class:`CorsoEmissions` reader.
+        created :py:class:`CorsoEmissions` reader (it is copied, not changed).
     :arg substances: Names of the species to import (ex. ``["CO2", "CH4"]``).
         By default every ``*_kty`` column of the catalogue is imported.
         The names are matched case insensitively against the column prefixes
@@ -526,17 +526,24 @@ class CorsoInventory(Inventory):
     :arg categories_mapping: Maps the CORSO sectors to the category names of
         the inventory. Sectors that are not given keep their CORSO name.
         Sectors mapped to ``None`` are dropped.
-    :arg bbox: Optional ``(lon_min, lon_max, lat_min, lat_max)`` box. Only the
-        sources strictly inside it are kept.
-    :arg min_emission: Minimal emission in kt/y required for a source to be
-        imported. See :py:meth:`CorsoEmissions.filter_emissions`.
+    :arg bbox: Optional ``(west, south, east, north)`` box in WGS84, the same
+        order as for the other emiproc readers. Only the sources strictly
+        inside it are kept.
+    :arg min_emission: Minimal CO2 emission in kt/y required for a source, or
+        for the plant it belongs to, to be imported. See
+        :py:meth:`CorsoEmissions.filter_emissions`.
     :arg year: The year of the inventory, only used as metadata.
     :arg group_nearby_sources: Whether sources sharing a plant name and closer
-        than ``distance_threshold_m`` are merged into a single source.
+        than ``distance_threshold_m`` are merged into a single source, whose ID
+        joins the catalogue IDs with commas (ex. ``"12,13"``).
     :arg distance_threshold_m: Maximal separation of the merged sources.
     :arg read_short_name: Whether the catalogue with the short names should be
         preferred. See :py:class:`CorsoEmissions`.
     """
+
+    #: The CORSO catalogue the inventory was read from. It is never changed,
+    #: so it always holds the catalogue values.
+    reader: CorsoEmissions
 
     def __init__(
         self,
@@ -563,23 +570,23 @@ class CorsoInventory(Inventory):
         self.grid = None
 
         if bbox is not None or min_emission is not None:
-            lon_min, lon_max, lat_min, lat_max = (
-                bbox if bbox is not None else (-180.0, 180.0, -90.0, 90.0)
+            west, south, east, north = (
+                bbox if bbox is not None else (-180.0, -90.0, 180.0, 90.0)
             )
-            reader.filter_emissions(
-                lon_min, lon_max, lat_min, lat_max, min_emission=min_emission
-            )
+            reader.filter_emissions(west, east, south, north, min_emission=min_emission)
+        self.reader = reader
 
-        sources = reader.df_emiss.reset_index()
+        rows = reader.df_emiss.reset_index()
+        id_column = rows.columns[0]
         if group_nearby_sources:
             emission_columns = [
-                column for column in sources.columns if column.lower().endswith("_kty")
+                column for column in rows.columns if column.lower().endswith("_kty")
             ]
-            sources = reader._sum_nearby_sources(
-                sources, emission_columns, distance_threshold_m
+            rows = reader._sum_nearby_sources(
+                rows, emission_columns, distance_threshold_m
             )
 
-        missing = {"longitude", "latitude", "sector"} - set(sources.columns)
+        missing = {"longitude", "latitude", "sector"} - set(rows.columns)
         if missing:
             raise ValueError(
                 f"The CORSO catalogue is missing the columns {sorted(missing)}."
@@ -587,7 +594,7 @@ class CorsoInventory(Inventory):
 
         available = {
             column[:-4].upper(): column
-            for column in sources.columns
+            for column in rows.columns
             if column.lower().endswith("_kty")
         }
         if not available:
@@ -605,127 +612,284 @@ class CorsoInventory(Inventory):
                     )
                 selected[key] = available[key]
 
-        resolved_mapping = {
-            str(sector).strip(): str(sector).strip()
-            for sector in sources["sector"].astype(str)
-        }
+        sectors = rows["sector"].astype(str).str.strip()
+        mapping = {sector: sector for sector in sectors}
         if categories_mapping is not None:
-            for sector, category in categories_mapping.items():
-                resolved_mapping[str(sector).strip()] = category
-        sources = sources.assign(
-            _category=sources["sector"].astype(str).str.strip().map(resolved_mapping)
-        )
-        sources = sources[sources["_category"].notna()]
-
-        self.gdf = None
-        self.gdfs = {}
-        for category, group in sources.groupby("_category", sort=True):
-            self.gdfs[str(category)] = gpd.GeoDataFrame(
-                {
-                    substance: group[column].astype(float).to_numpy()
-                    * KTY_TO_KG_PER_YEAR
-                    for substance, column in selected.items()
-                },
-                geometry=gpd.points_from_xy(
-                    group["longitude"].astype(float),
-                    group["latitude"].astype(float),
-                ),
-                crs=WGS84,
+            mapping.update(
+                {str(key).strip(): value for key, value in categories_mapping.items()}
             )
+        rows = rows.assign(_category=sectors.map(mapping))
+        rows = rows[rows["_category"].notna()]
 
-        self._set_corso_profiles(reader, sources, selected)
+        index = pd.Index(rows[id_column].to_numpy(), name=id_column)
+        names = (
+            rows["plant_name"].to_numpy()
+            if "plant_name" in rows
+            else np.full(len(rows), None)
+        )
+        sources = pd.DataFrame(
+            {
+                "name": names,
+                "category": rows["_category"].astype(str).to_numpy(),
+                "longitude": rows["longitude"].astype(float).to_numpy(),
+                "latitude": rows["latitude"].astype(float).to_numpy(),
+                **{
+                    column: rows[column].to_numpy()
+                    for column in _METADATA_COLUMNS
+                    if column in rows
+                },
+            },
+            index=index,
+        )
+        emissions = pd.DataFrame(
+            {
+                substance: rows[column].astype(float).to_numpy() * KTY_TO_KG_PER_YEAR
+                for substance, column in selected.items()
+            },
+            index=index,
+        )
+        self._catalogue_columns = dict(selected)
+        self._set_point_sources(sources, emissions, crs=WGS84)
+        self._set_corso_profiles()
 
         self.history.append(
             f"Read {len(sources)} CORSO sources for {sorted(selected)}"
             f" in {len(self.gdfs)} categories."
         )
 
-    def _set_corso_profiles(
-        self,
-        reader: CorsoEmissions,
-        sources: pd.DataFrame,
-        selected: Mapping[str, str],
-    ) -> None:
-        """Combine the per source CORSO profiles into emiproc profiles."""
+    def _on_factors_changed(self) -> None:
+        self._set_corso_profiles()
 
-        def profile_of(table: pd.DataFrame, profile_id: Hashable) -> np.ndarray:
-            values = table[table.index == profile_id].to_numpy(dtype=float).flatten()
-            if values.size == 0:
-                raise ValueError(f"CORSO profile {profile_id!r} is not defined.")
-            return values
+    def _copy_point_metadata(self, inv: CorsoInventory) -> None:
+        super()._copy_point_metadata(inv)
+        inv.reader = self.reader
+        inv._catalogue_columns = dict(self._catalogue_columns)
 
-        def combined(
-            table: pd.DataFrame,
-            id_column: str,
-            group: pd.DataFrame,
-            weights: np.ndarray,
-        ) -> np.ndarray:
-            """Emission weighted mean of the profiles of the sources."""
-            stacked = np.stack(
-                [profile_of(table, source_id) for source_id in group[id_column]]
+    def _members(self, source_id: Hashable) -> list:
+        """Return the catalogue IDs of a source of the inventory."""
+        catalogue_ids = self.reader.df_emiss.index
+        if source_id in catalogue_ids:
+            return [source_id]
+        if isinstance(source_id, str) and "," in source_id:
+            by_str = {str(catalogue_id): catalogue_id for catalogue_id in catalogue_ids}
+            return [by_str[member] for member in source_id.split(",")]
+        raise KeyError(f"Unknown source ID {source_id!r} in {self}.")
+
+    def _source_of(self, catalogue_id: Hashable) -> Hashable:
+        """Return the source of the inventory containing a catalogue ID."""
+        if catalogue_id in self.sources.index:
+            return catalogue_id
+        for source_id in self.sources.index:
+            if isinstance(source_id, str) and str(catalogue_id) in source_id.split(","):
+                return source_id
+        raise KeyError(f"Unknown source ID {catalogue_id!r} in {self}.")
+
+    def for_month(self, month: int | datetime | pd.Timestamp) -> CorsoInventory:
+        """Return the emissions of one month, expressed as yearly rates.
+
+        Every source is multiplied by its CORSO monthly factor, which is 1 on
+        average over the year. The result is on the same time basis as an
+        inventory holding the mean of that month, ex.
+        :py:class:`~emiproc.inventories.cams_global.CAMSGlobal` read with
+        ``date=``, from which it can then be subtracted::
+
+            cams = read_cams_global(files, date=date)
+            cams.subtract(corso.unscaled().for_month(date), ...)
+
+        The scaling of :py:meth:`scale_plant` is included, unless the method
+        is called on :py:meth:`unscaled`.
+
+        :arg month: The month, from 1 to 12, or a date.
+
+        :return: A copy of the inventory holding the emissions of that month
+            in ``kg/y``. It has no temporal profiles, as the month is already
+            applied, and like the result of any operator it does not carry
+            the point-source metadata.
+        """
+        self._check_point_metadata()
+        if not isinstance(month, (int, np.integer)):
+            month = pd.Timestamp(month).month
+        if not 1 <= month <= 12:
+            raise ValueError(f"{month=} must be between 1 and 12.")
+        catalogue = self.reader.df_emiss
+        if "ID_MonthFact" not in catalogue:
+            raise ValueError("The CORSO catalogue has no monthly profiles.")
+
+        # The catalogue sources, with the source of the inventory they belong
+        # to: themselves, or their group with `group_nearby_sources`.
+        owner = pd.Series(
+            {
+                member: source_id
+                for source_id in self.sources.index
+                for member in self._members(source_id)
+            }
+        )
+        month_factor = self.reader.df_month.iloc[:, month - 1].astype(float)
+        factors = catalogue.loc[owner.index, "ID_MonthFact"].map(month_factor)
+        if factors.isna().any():
+            raise ValueError(
+                "No monthly profile for the CORSO sources"
+                f" {factors.index[factors.isna()].tolist()}."
             )
-            total = weights.sum()
-            if total <= 0:
-                averaged = stacked.mean(axis=0)
-            else:
-                averaged = (stacked * weights[:, None]).sum(axis=0) / total
-            if not np.isfinite(averaged).all() or averaged.sum() <= 0:
-                return np.full(stacked.shape[1], 1.0 / stacked.shape[1])
-            return averaged / averaged.sum()
+        kty = catalogue.loc[owner.index, list(self._catalogue_columns.values())]
+        monthly = (
+            kty.astype(float)
+            .mul(factors, axis=0)
+            .groupby(owner.to_numpy(), sort=False)
+            .sum(min_count=1)
+        )
+        monthly.columns = list(self._catalogue_columns)
+        emissions = monthly.loc[self.sources.index] * KTY_TO_KG_PER_YEAR * self._factors
 
-        needed = {"ID_MonthFact", "ID_WeekFact", "ID_HourFact", "ID_VertProf"}
-        if needed - set(sources.columns):
+        inv = self.copy()
+        inv.name = self.name
+        for gdf in inv.gdfs.values():
+            gdf[emissions.columns] = emissions.loc[gdf.index]
+        inv.t_profiles_groups = None
+        inv.t_profiles_indexes = None
+        inv.history.append(f"Emissions of month {month}, as yearly rates")
+        return inv
+
+    def get_emission(
+        self,
+        source_id: Hashable,
+        specie: str,
+        requested_date: datetime | pd.Timestamp,
+        interpolate_month: bool = True,
+    ) -> float:
+        """Emission rate of a source in kg/s at a date, scaled like the inventory.
+
+        Same as :py:meth:`CorsoEmissions.get_emission`, multiplied by the factor
+        set with :py:meth:`scale_plant`. ``source_id`` is a source of the
+        inventory (a group of sources is summed) or a catalogue ID. The dates
+        are in local standard time, as the CORSO temporal profiles.
+        """
+        self._check_point_metadata()
+        factor = self.factor_of(self._source_of(source_id), specie.upper())
+        return factor * sum(
+            self.reader.get_emission(member, specie, requested_date, interpolate_month)
+            for member in self._members(source_id)
+        )
+
+    def get_emission_tser(
+        self,
+        source_id: Hashable,
+        specie: str,
+        dates: DateValues,
+        interpolate_month: bool = True,
+    ) -> npt.NDArray[np.float64]:
+        """Emission time series of a source in kg/s, scaled like the inventory.
+
+        See :py:meth:`get_emission`.
+        """
+        self._check_point_metadata()
+        dates = list(dates)
+        factor = self.factor_of(self._source_of(source_id), specie.upper())
+        return factor * sum(
+            self.reader.get_emission_tser(member, specie, dates, interpolate_month)
+            for member in self._members(source_id)
+        )
+
+    def get_profile(
+        self,
+        source_id: Hashable,
+    ) -> tuple[npt.NDArray[np.int_], npt.NDArray[np.float64]]:
+        """Vertical profile of a source, see :py:meth:`CorsoEmissions.get_profile`.
+
+        For a group of sources, the CO2 weighted mean of their profiles.
+        """
+        members = self._members(source_id)
+        if len(members) == 1:
+            return self.reader.get_profile(members[0])
+        heights, profiles = zip(*(self.reader.get_profile(m) for m in members))
+        catalogue = self.reader.df_emiss
+        weights = (
+            catalogue.loc[members, "co2_kty"].astype(float).fillna(0.0).to_numpy()
+            if "co2_kty" in catalogue
+            else np.ones(len(members))
+        )
+        if weights.sum() <= 0:
+            weights = np.ones(len(members))
+        return heights[0], np.average(np.stack(profiles), axis=0, weights=weights)
+
+    def _set_corso_profiles(self) -> None:
+        """Combine the per source CORSO profiles into emiproc profiles."""
+        if set(_PROFILE_COLUMNS) - set(self.sources.columns):
             self.logger.warning(
                 "The CORSO catalogue has no profile columns, profiles are not set."
             )
             return
+        reader = self.reader
 
+        def combined(
+            table: pd.DataFrame, profile_ids: pd.Series, weights: np.ndarray
+        ) -> np.ndarray:
+            """Emission weighted mean of the profiles of the sources."""
+            stacked = []
+            for profile_id in profile_ids:
+                values = table[table.index == profile_id].to_numpy(dtype=float)
+                if values.size == 0:
+                    raise ValueError(f"CORSO profile {profile_id!r} is not defined.")
+                stacked.append(values.flatten())
+            stacked = np.stack(stacked)
+            if weights.sum() <= 0:
+                averaged = stacked.mean(axis=0)
+            else:
+                averaged = (stacked * weights[:, None]).sum(axis=0) / weights.sum()
+            if not np.isfinite(averaged).all() or averaged.sum() <= 0:
+                return np.full(stacked.shape[1], 1.0 / stacked.shape[1])
+            return averaged / averaged.sum()
+
+        emissions = (self._original_emissions * self._factors).fillna(0.0)
         categories: list[str] = []
         substances: list[str] = []
         temporal: list[list] = []
         vertical: list[np.ndarray] = []
-
-        for category, group in sources.groupby("_category", sort=True):
-            for substance, column in selected.items():
-                weights = group[column].astype(float).to_numpy()
-                weights = np.nan_to_num(weights, nan=0.0)
+        for category, group in self.sources.groupby("category", sort=True):
+            for substance in emissions.columns:
+                weights = emissions.loc[group.index, substance].to_numpy()
                 categories.append(str(category))
                 substances.append(substance)
                 temporal.append(
                     [
                         MounthsProfile(
-                            combined(reader.df_month, "ID_MonthFact", group, weights)
+                            combined(reader.df_month, group["ID_MonthFact"], weights)
                         ),
                         WeeklyProfile(
-                            combined(reader.df_week, "ID_WeekFact", group, weights)
+                            combined(reader.df_week, group["ID_WeekFact"], weights)
                         ),
                         DailyProfile(
-                            combined(reader.df_hour, "ID_HourFact", group, weights)
+                            combined(reader.df_hour, group["ID_HourFact"], weights)
                         ),
                     ]
                 )
-                vertical.append(combined(reader.df_vert, "ID_VertProf", group, weights))
-
+                vertical.append(combined(reader.df_vert, group["ID_VertProf"], weights))
         if not temporal:
             return
 
-        unique_categories = sorted(set(categories))
-        unique_substances = sorted(set(substances))
         indexes = xr.DataArray(
-            np.full((len(unique_categories), len(unique_substances)), -1, dtype=int),
+            np.full((len(set(categories)), len(set(substances))), -1, dtype=int),
             dims=("category", "substance"),
             coords={
-                "category": unique_categories,
-                "substance": unique_substances,
+                "category": sorted(set(categories)),
+                "substance": sorted(set(substances)),
             },
         )
         for position, (category, substance) in enumerate(zip(categories, substances)):
             indexes.loc[{"category": category, "substance": substance}] = position
 
         self.set_profiles(CompositeTemporalProfiles(temporal), indexes)
-
         ratios = np.stack(vertical)
         heights = (
             np.arange(1, ratios.shape[1] + 1, dtype=float) * CORSO_VERTICAL_LAYER_HEIGHT
         )
         self.set_profiles(VerticalProfiles(ratios, heights), indexes)
+
+
+__all__ = [
+    "CORSO_TO_CAMS_CATEGORIES",
+    "CORSO_TO_CAMS_SUBSTANCES",
+    "CorsoEmissions",
+    "CorsoInventory",
+    "interp_monthly_values",
+]

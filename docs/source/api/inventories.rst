@@ -8,6 +8,9 @@ Inventory Class
 .. autoclass:: emiproc.inventories.Inventory
     :members:
 
+.. autoclass:: emiproc.inventories.point_sources.PointSourceInventory
+    :members: select, scale_plant, factor_of, unscaled
+
 
 Available Inventories 
 ---------------------
@@ -64,58 +67,58 @@ Available Inventories
 
 .. autoclass:: emiproc.inventories.corso.CorsoInventory
     :special-members: __init__
+    :members: for_month, get_emission, get_emission_tser, get_profile
 
 .. autoclass:: emiproc.inventories.corso.CorsoEmissions
     :members:
 
 :py:class:`~emiproc.inventories.corso.CorsoInventory` reads the CORSO
-catalogue as a regular emiproc inventory: the sources are stored as points in
-:py:attr:`~emiproc.inventories.Inventory.gdfs` in ``kg/y``, one category per
-CORSO sector, together with their temporal and vertical profiles. It can
-therefore be used with every emiproc operator and exporter.
-:py:class:`~emiproc.inventories.corso.CorsoEmissions` remains available as the
-lower level reader for the individual CSV files and per-source time series.
+catalogue as a
+:py:class:`~emiproc.inventories.point_sources.PointSourceInventory`: the
+sources are stored as points in :py:attr:`~emiproc.inventories.Inventory.gdfs`
+in ``kg/y``, one category per CORSO sector, indexed by their catalogue ID, and
+``sources`` describes each of them (plant name, sector, fuel, coordinates).
+Single plants can be scaled to observations::
 
-Because a global inventory such as
-:py:class:`~emiproc.inventories.cams_global.CAMSGlobal` already contains the
-emissions of those point sources, combining the two naively would count them
-twice. Use
-:py:func:`~emiproc.inventories.utils.merge_inventories_without_double_counting`
-to remove the point sources from the grid cells that contain them and add them
-back at their own resolution::
-
-    from emiproc.inventories.cams_global import (
-        CAMSGlobal,
-        DEFAULT_CORSO_SECTOR_MAPPING,
-        DEFAULT_CORSO_SUBSTANCE_MAPPING,
-    )
     from emiproc.inventories.corso import CorsoInventory
-    from emiproc.inventories.utils import (
-        merge_inventories_without_double_counting,
+
+    corso = CorsoInventory(corso_path, bbox=(west, south, east, north))
+    corso.scale_plant("<plant name>", observed=9.6e6, energy_mwh=9.8e6)
+    corso.scaling  # what was scaled, with the CO2 intensity in t/MWh
+
+The scaling is always applied to the catalogue values, so calling it again
+replaces it. ``corso.unscaled()`` returns the catalogue values,
+``corso.for_month(date)`` the emissions of one month as yearly rates, and
+``corso.get_emission`` / ``corso.get_profile`` give the per source time series
+including the scaling. :py:class:`~emiproc.inventories.corso.CorsoEmissions`
+remains available as the lower level reader of the CSV files.
+
+A global inventory such as
+:py:class:`~emiproc.inventories.cams_global.CAMSGlobal` already contains the
+emissions of those point sources. Remove them with
+:py:meth:`~emiproc.inventories.Inventory.subtract` before adding the point
+sources explicitly::
+
+    from emiproc.inventories.cams_global import read_cams_global
+    from emiproc.inventories.corso import (
+        CORSO_TO_CAMS_CATEGORIES,
+        CORSO_TO_CAMS_SUBSTANCES,
     )
 
-    cams = CAMSGlobal("CAMS-GLOB-ANT_v6.2_nitrogen-oxides_2021.nc")
-    corso = CorsoInventory(
-        "/capstor/store/cscs/empa/em05/vhess/input_data/corso"
-    )
-    inventory = merge_inventories_without_double_counting(
-        cams,
-        corso,
-        category_mapping=DEFAULT_CORSO_SECTOR_MAPPING,
-        substance_mapping=DEFAULT_CORSO_SUBSTANCE_MAPPING,
+    cams = read_cams_global(nox_files, bbox=(west, south, east, north), date=date)
+    cams.subtract(
+        corso.unscaled().for_month(date),
+        category_mapping=CORSO_TO_CAMS_CATEGORIES,
+        substance_mapping=CORSO_TO_CAMS_SUBSTANCES,
     )
 
-By default CORSO sectors map to ``power`` -> ``ene``, ``cement`` and
-``iron&steel`` -> ``ind`` and ``syntheticfuel`` -> ``ref``. Pass your own
-``category_mapping`` to override them. If the point sources exceed the coarse
-emissions of a cell, the residual is clipped to zero and a warning is issued;
-use ``negative_policy="raise"`` for strict validation or ``"allow"`` to keep
-negative values. The returned inventory carries a ``subtraction_summary``
-reporting what was requested, what was actually removed and how much was
-clipped.
+CORSO sectors map to ``power`` -> ``ene``, ``cement`` and ``iron&steel`` ->
+``ind`` and ``syntheticfuel`` -> ``ref``, and the substances ``NOX`` ->
+``NOx`` and ``SOX`` -> ``SO2``. Several CAMS files given to
+:py:func:`~emiproc.inventories.cams_global.read_cams_global` are summed per
+sector, so this mapping also works for CO2, which is split over two files.
 
-Use :py:func:`~emiproc.inventories.utils.subtract_inventories` directly when
-you only want the coarse inventory with the detailed sources removed.
+.. autofunction:: emiproc.inventories.cams_global.read_cams_global
 
 .. autoclass:: emiproc.inventories.wetcharts.WetCHARTs
     :special-members: __init__

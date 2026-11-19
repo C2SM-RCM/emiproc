@@ -185,12 +185,12 @@ is the public-API index, `docs/source/tutos/` the notebooks.
 
 ```bash
 N=.claude/skills/read-emiproc/nav.py
-python3 $N inventories                     # CAMSGlobal, inventories/cams_global.py:253
-python3 $N grids                           # MicroHHGrid, grids.py:589
+python3 $N inventories                     # CAMSGlobal, inventories/cams_global.py:224
+python3 $N grids                           # MicroHHGrid, grids.py:592
 python3 $N find MicroHH --all              # who constructs one
-python3 $N module exports.microhh          # export_cams_global_to_microhh :204
-python3 $N sym export_cams_global_to_microhh
-python3 $N tests export_cams_global_to_microhh
+python3 $N module exports.microhh          # export_to_microhh
+python3 $N sym export_to_microhh
+python3 $N tests export_to_microhh
 ```
 
 Six commands, no full-file reads, and you have the reader, the grid, the
