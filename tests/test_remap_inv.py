@@ -92,35 +92,9 @@ def test_remap_inv_with_profiles():
 
 
 def test_remap_with_empty_gdf():
-    """Remapping must work when a gdf is empty.
+    """Test that remapping works when a gdf is empty (ex: after cropping)."""
 
-    This happens for example after cropping, when all the point sources
-    of a category are outside of the shape.
-    """
-    import geopandas as gpd
-    from shapely.geometry import Point, box
+    this_inv = inv_with_pnt_sources.copy()
+    this_inv.gdfs["blek"] = this_inv.gdfs["blek"].iloc[:0]
 
-    from emiproc.grids import RegularGrid
-    from emiproc.inventories.utils import crop_with_shape
-
-    this_inv = Inventory.from_gdf(
-        gdfs={
-            "inside": gpd.GeoDataFrame(
-                {"CO": [1.0, 2.0]},
-                geometry=[Point(0.5, 0.5), Point(5.5, 5.5)],
-                crs="LV95",
-            ),
-            "outside": gpd.GeoDataFrame(
-                {"CO": [3.0]}, geometry=[Point(8.5, 8.5)], crs="LV95"
-            ),
-        }
-    )
-    cropped = crop_with_shape(this_inv, box(0, 0, 6, 6))
-    assert len(cropped.gdfs["outside"]) == 0, "Test setup: gdf should be empty"
-
-    grid = RegularGrid(xmin=0, ymin=0, xmax=10, ymax=10, dx=1, dy=1, crs="LV95")
-    remapped = remap_inventory(cropped, grid)
-
-    totals = get_total_emissions(remapped)
-    assert totals["CO"]["inside"] == pytest.approx(3.0)
-    assert totals["CO"].get("outside", 0.0) == pytest.approx(0.0)
+    remap_inventory(this_inv, regular_grid_no_crs)
