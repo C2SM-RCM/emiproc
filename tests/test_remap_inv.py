@@ -89,3 +89,12 @@ def test_remap_inv_with_profiles():
         len(remapped_inv.t_profiles_groups) > 1
     ), "There should be more than one profiles"
     assert remapped_inv.t_profiles_indexes.dims == indexes_inv_catsubcell.dims
+
+
+def test_remap_with_empty_gdf():
+    """Test that remapping works when a gdf is empty (ex: after cropping)."""
+
+    this_inv = inv_with_pnt_sources.copy()
+    this_inv.gdfs["blek"] = this_inv.gdfs["blek"].iloc[:0]
+
+    remap_inventory(this_inv, regular_grid_no_crs)

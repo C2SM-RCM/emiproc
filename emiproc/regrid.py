@@ -534,6 +534,8 @@ def remap_inventory(
     # Add the other mappings
     if not keep_gdfs:
         for category, gdf in inv.gdfs.items():
+            if len(gdf) == 0:
+                continue
             # Get the weights of that gdf
             if weights_file is None:
                 w_file = None
