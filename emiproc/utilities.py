@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import shutil
 import sys
+import tempfile
 import time
 import urllib
 from enum import Enum
 from functools import cache
-from io import BytesIO
 from os import PathLike
 from pathlib import Path
 from typing import Literal, overload
-from urllib.request import urlopen
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 from warnings import warn
 from zipfile import ZipFile
 
@@ -100,6 +103,76 @@ def grid_polygon_intersects(
     return out
 
 
+def download_file(
+    url: str,
+    dest: PathLike,
+    timeout: float = 60,
+    retries: int = 3,
+    headers: dict[str, str] | None = None,
+) -> Path:
+    """Download a file with a timeout and retries.
+
+    The file is first written to a temporary file and only moved to
+    ``dest`` once the download succeeded, so a failed download never
+    leaves a partial file behind.
+
+    :arg url: The url to download.
+    :arg dest: The path where to save the file.
+    :arg timeout: Timeout in seconds for the connection and each read.
+    :arg retries: Number of attempts before giving up.
+    :arg headers: Optional http headers to send with the request.
+
+    :returns: The path to the downloaded file.
+    """
+    logger = logging.getLogger("emiproc.download_file")
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(dest.name + ".part")
+    for attempt in range(1, retries + 1):
+        try:
+            request = Request(url, headers=headers or {})
+            with urlopen(request, timeout=timeout) as response, open(tmp, "wb") as f:
+                shutil.copyfileobj(response, f)
+            tmp.replace(dest)
+            return dest
+        except (URLError, TimeoutError, ConnectionError) as e:
+            tmp.unlink(missing_ok=True)
+            if attempt == retries:
+                raise RuntimeError(
+                    f"Failed to download {url} after {retries} attempts: {e}"
+                ) from e
+            wait = 5 * attempt
+            logger.warning(
+                f"Download of {url} failed ({e}), retrying in {wait}s "
+                f"(attempt {attempt}/{retries})"
+            )
+            time.sleep(wait)
+
+
+def _github_headers() -> dict[str, str]:
+    """Authentication headers for the github api, if a token is available."""
+    token = os.environ.get("GITHUB_TOKEN")
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _download_and_extract_zip(url: str, extract_to: Path, **kwargs) -> None:
+    """Download a zip file and extract it atomically into ``extract_to``.
+
+    The content is first extracted to a temporary directory, which is only
+    renamed to ``extract_to`` once everything succeeded.
+    """
+    extract_to = Path(extract_to)
+    extract_to.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=extract_to.parent) as tmpdir:
+        zip_path = download_file(url, Path(tmpdir) / "download.zip", **kwargs)
+        extracted = Path(tmpdir) / "extracted"
+        with ZipFile(zip_path) as zf:
+            zf.extractall(extracted)
+        if extract_to.exists():
+            shutil.rmtree(extract_to)
+        extracted.rename(extract_to)
+
+
 def get_timezones(
     update: bool = False,
     version: str | None = None,
@@ -126,16 +199,16 @@ def get_timezones(
     """
     logger = logging.getLogger("emiproc.get_timezones")
 
-    latest_dir = FILES_DIR / "timezones" / "latest"
+    timezones_dir = FILES_DIR / "timezones"
     if version:
-        path_to_save = FILES_DIR / "timezones" / version
+        path_to_save = timezones_dir / version
     else:
-        path_to_save = latest_dir
-    path_to_save.mkdir(parents=True, exist_ok=True)
+        path_to_save = timezones_dir / "latest"
+    timezones_dir.mkdir(parents=True, exist_ok=True)
 
     raw_file_path = path_to_save / "combined-shapefile-with-oceans.shp"
 
-    filelock = FileLock(str(raw_file_path) + ".lock")
+    filelock = FileLock(str(path_to_save) + ".lock")
 
     with filelock:
         # First get the correct version we need
@@ -145,23 +218,14 @@ def get_timezones(
             )
             repo_url = "https://github.com/evansiroky/timezone-boundary-builder"
 
-            # Get the latest version
-
             if version is None:
-                # Get the version to download
-                with urllib.request.urlopen(
-                    repo_url_api + "/releases/latest"
-                ) as response:
-                    if response.status == 200:
-                        release_info = json.loads(response.read().decode("utf-8"))
-                    else:
-                        raise ValueError(
-                            "Failed to retrieve latest release info. Status code:"
-                            f" {response.status}"
-                        )
-
-                latest_version = release_info["tag_name"]
-                version_to_download = latest_version
+                # Get the latest version
+                request = Request(
+                    repo_url_api + "/releases/latest", headers=_github_headers()
+                )
+                with urlopen(request, timeout=60) as response:
+                    release_info = json.loads(response.read().decode("utf-8"))
+                version_to_download = release_info["tag_name"]
             else:
                 # Download the specific version
                 version_to_download = version
@@ -169,16 +233,7 @@ def get_timezones(
             # Download the file
             url = f"{repo_url}/releases/download/{version_to_download}/timezones-with-oceans.shapefile.zip"
             logger.log(PROCESS, f"Downloading timezones from {url}")
-            with urllib.request.urlopen(url) as response:
-                if response.status == 200:
-                    resp = response.read()
-                else:
-                    raise ValueError(
-                        "Failed to retrieve latest release info. Status code:"
-                        f" {response.status}"
-                    )
-            zipfile = ZipFile(BytesIO(resp))
-            zipfile.extractall(path_to_save)
+            _download_and_extract_zip(url, path_to_save, timeout=120)
 
     if not simplify_tolerance:
         return gpd.read_file(str(raw_file_path))
@@ -301,13 +356,10 @@ def get_natural_earth(
                 "https://naturalearth.s3.amazonaws.com/{resolution}_"
                 "{category}/ne_{resolution}_{name}.zip"
             )
-            path_to_save.mkdir(parents=True, exist_ok=True)
             url = URL_TEMPLATE.format(
                 resolution=resolution, category=category, name=name
             )
-            resp = urlopen(url)
-            zipfile = ZipFile(BytesIO(resp.read()))
-            zipfile.extractall(path_to_save)
+            _download_and_extract_zip(url, path_to_save, timeout=120)
 
     # Load the country file
     shpfile = str(path_to_save / f"ne_{resolution}_{name}.shp")
