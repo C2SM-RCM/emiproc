@@ -12,6 +12,7 @@ import time
 import urllib
 from enum import Enum
 from functools import cache
+from http.client import HTTPException, IncompleteRead
 from os import PathLike
 from pathlib import Path
 from typing import Literal, overload
@@ -133,9 +134,15 @@ def download_file(
             request = Request(url, headers=headers or {})
             with urlopen(request, timeout=timeout) as response, open(tmp, "wb") as f:
                 shutil.copyfileobj(response, f)
+                # A connection closed early is not an error for http.client,
+                # so check that we received everything the server announced
+                expected = response.headers.get("Content-Length")
+                received = f.tell()
+                if expected is not None and received != int(expected):
+                    raise IncompleteRead(b"", int(expected) - received)
             tmp.replace(dest)
             return dest
-        except (URLError, TimeoutError, ConnectionError) as e:
+        except (URLError, TimeoutError, ConnectionError, HTTPException) as e:
             tmp.unlink(missing_ok=True)
             if attempt == retries:
                 raise RuntimeError(
