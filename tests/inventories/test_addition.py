@@ -252,7 +252,7 @@ def test_profiles_values():
     summed_inv = add_inventories(inv1, inv2)
 
     total_summed = summed_inv.total_emissions
-    types_order = list(summed_inv.t_profiles_groups._profiles.keys())
+    types_order = summed_inv.t_profiles_groups.types
     expected_ratios = _weighted_expected(
         _composite_ratios(temporal_profiles.three_profiles[1], types_order),
         _composite_ratios(inv2_profiles[0], types_order),
@@ -343,7 +343,7 @@ def test_profiles_values_independent_of_type_order():
     )
 
     summed_reversed_inv = add_inventories(inv1, inv2_reversed)
-    types_order = list(summed_reversed_inv.t_profiles_groups._profiles.keys())
+    types_order = summed_reversed_inv.t_profiles_groups.types
     expected_ch4 = _weighted_expected(
         _composite_ratios(inv1_profiles[0], types_order),
         _composite_ratios(inv2_profiles_reversed[0], types_order),
