@@ -1,12 +1,11 @@
 import logging
 from pathlib import Path
-from urllib.request import urlretrieve
-
 import xarray as xr
 
 from emiproc import FILES_DIR
 from emiproc.grids import ICONGrid
 from emiproc.inventories import Inventory
+from emiproc.utilities import download_file
 import geopandas as gpd
 
 from filelock import FileLock
@@ -28,7 +27,7 @@ def download_test_grid(grid_filename: str):
 
     url = ICON_GRID_REPO + grid_filename
     logger.info("Downloading test grid from %s", url)
-    urlretrieve(url, ICON_GRID_DIR / Path(url).name)
+    download_file(url, ICON_GRID_DIR / Path(url).name, timeout=120)
 
 
 def get_test_grid(
