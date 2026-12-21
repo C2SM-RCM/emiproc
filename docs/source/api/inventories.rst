@@ -59,5 +59,10 @@ Available Inventories
 .. autoclass:: emiproc.inventories.cams_reg_aq.CAMS_REG_AQ
     :special-members: __init__
 
+.. autoclass:: emiproc.inventories.cams_global.CAMSGlobal
+    :special-members: __init__
+
+.. autofunction:: emiproc.inventories.cams_global.read_cams_global
+
 .. autoclass:: emiproc.inventories.wetcharts.WetCHARTs
     :special-members: __init__
