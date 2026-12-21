@@ -62,6 +62,11 @@ Available Inventories
 .. autoclass:: emiproc.inventories.cams_reg_aq.CAMS_REG_AQ
     :special-members: __init__
 
+.. autoclass:: emiproc.inventories.cams_global.CAMSGlobal
+    :special-members: __init__
+
+.. autofunction:: emiproc.inventories.cams_global.read_cams_global
+
 .. autoclass:: emiproc.inventories.corso.CorsoInventory
     :special-members: __init__
     :members: for_month, get_emission, get_emission_tser, get_profile
