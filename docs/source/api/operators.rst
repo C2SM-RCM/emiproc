@@ -76,6 +76,19 @@ target. Two options, both for ``negative_policy="clip"``, deal with it::
 ``subtraction_summary`` reports how much each of them removed in
 ``removed_from_neighbours_kg_y`` and ``removed_by_spreading_kg_y``.
 
+:py:func:`~emiproc.plots.plot_subtraction` and
+:py:func:`~emiproc.plots.plot_emission_field` show the field before and after
+the subtraction and the emissions removed, optionally with the point sources
+and the affected cells outlined::
+
+    from emiproc.plots import plot_subtraction
+
+    plot_subtraction(gridded_inv, "CO2", difference=True,
+                     point_sources=point_sources_inv, mark_cells="clipped")
+
+.. autofunction:: emiproc.plots.plot_subtraction
+
+.. autofunction:: emiproc.plots.plot_emission_field
 
 Profiles Operators 
 ------------------
