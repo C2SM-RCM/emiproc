@@ -95,5 +95,30 @@ replaces it. ``corso.unscaled()`` returns the catalogue values,
 including the scaling. :py:class:`~emiproc.inventories.corso.CorsoEmissions`
 remains available as the lower level reader of the CSV files.
 
+A global inventory such as
+:py:class:`~emiproc.inventories.cams_global.CAMSGlobal` already contains the
+emissions of those point sources. Remove them with
+:py:meth:`~emiproc.inventories.Inventory.subtract` before adding the point
+sources explicitly::
+
+    from emiproc.inventories.cams_global import read_cams_global
+    from emiproc.inventories.corso import (
+        CORSO_TO_CAMS_CATEGORIES,
+        CORSO_TO_CAMS_SUBSTANCES,
+    )
+
+    cams = read_cams_global(nox_files, bbox=(west, south, east, north), date=date)
+    cams.subtract(
+        corso.unscaled().for_month(date),
+        category_mapping=CORSO_TO_CAMS_CATEGORIES,
+        substance_mapping=CORSO_TO_CAMS_SUBSTANCES,
+    )
+
+CORSO sectors map to ``power`` -> ``ene``, ``cement`` and ``iron&steel`` ->
+``ind`` and ``syntheticfuel`` -> ``ref``, and the substances ``NOX`` ->
+``NOx`` and ``SOX`` -> ``SO2``. Several CAMS files given to
+:py:func:`~emiproc.inventories.cams_global.read_cams_global` are summed per
+sector, so this mapping also works for CO2, which is split over two files.
+
 .. autoclass:: emiproc.inventories.wetcharts.WetCHARTs
     :special-members: __init__

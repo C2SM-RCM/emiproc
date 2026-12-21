@@ -1,5 +1,8 @@
 from __future__ import annotations
 import logging
+import os
+from os import PathLike
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -259,3 +262,22 @@ def _scale_emission_temporally_sum_total_first(
         )
 
     return da_out
+
+
+def write_netcdf(ds: xr.Dataset, path: PathLike, **kwargs) -> Path:
+    """Write a dataset, replacing the file atomically.
+
+    The dataset is written next to the target and then moved onto it, so that
+    an existing file that is still open elsewhere (a notebook that did not
+    close it, for example) does not make the write fail, and so that an
+    interrupted write cannot leave a half written file behind.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        ds.to_netcdf(temporary, **kwargs)
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
