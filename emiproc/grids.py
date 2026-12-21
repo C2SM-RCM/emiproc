@@ -11,7 +11,7 @@ import math
 from pathlib import Path
 import warnings
 from functools import cache, cached_property
-from typing import Iterable
+from typing import Iterable, Literal
 
 import geopandas as gpd
 import numpy as np
@@ -20,6 +20,8 @@ import xarray as xr
 from shapely.geometry import LineString, MultiPolygon, Point, Polygon, box
 from shapely.ops import split
 from shapely.creation import polygons
+from pyproj.aoi import AreaOfInterest
+from pyproj.database import query_utm_crs_info
 
 WGS84 = 4326
 WGS84_PROJECTED = 3857
@@ -499,6 +501,196 @@ class RegularGrid(Grid):
             ) from e
 
         return grid
+
+
+class RectilinearGrid(Grid):
+    """Longitude/latitude grid whose one-dimensional spacing may vary.
+
+    Cell edges are placed halfway between adjacent centers. Latitude edges are
+    limited to the poles. Cells use the same longitude-major, latitude-minor
+    ordering as :class:`RegularGrid`.
+    """
+
+    def __init__(
+        self,
+        x_centers: np.ndarray,
+        y_centers: np.ndarray,
+        name: str | None = None,
+        crs: int | str = WGS84,
+    ) -> None:
+        self.lon_range = np.asarray(x_centers, dtype=float)
+        self.lat_range = np.asarray(y_centers, dtype=float)
+        if self.lon_range.ndim != 1 or self.lat_range.ndim != 1:
+            raise ValueError("Rectilinear grid centers must be one-dimensional.")
+        if len(self.lon_range) < 2 or len(self.lat_range) < 2:
+            raise ValueError(
+                "Rectilinear grids require at least two centers on each axis."
+            )
+        if np.any(np.diff(self.lon_range) <= 0) or np.any(np.diff(self.lat_range) <= 0):
+            raise ValueError("Rectilinear grid centers must be strictly increasing.")
+
+        def centers_to_bounds(centers: np.ndarray) -> np.ndarray:
+            midpoints = (centers[:-1] + centers[1:]) / 2
+            return np.concatenate(
+                (
+                    [centers[0] - (midpoints[0] - centers[0])],
+                    midpoints,
+                    [centers[-1] + (centers[-1] - midpoints[-1])],
+                )
+            )
+
+        self.lon_bounds = centers_to_bounds(self.lon_range)
+        self.lat_bounds = centers_to_bounds(self.lat_range)
+        if pyproj.CRS.from_user_input(crs).is_geographic:
+            self.lat_bounds = np.clip(self.lat_bounds, -90.0, 90.0)
+
+        self.nx = len(self.lon_range)
+        self.ny = len(self.lat_range)
+        self.xmin = float(self.lon_bounds[0])
+        self.xmax = float(self.lon_bounds[-1])
+        self.ymin = float(self.lat_bounds[0])
+        self.ymax = float(self.lat_bounds[-1])
+        super().__init__(name, crs)
+
+    @cached_property
+    def cells_as_polylist(self) -> list[Polygon]:
+        return [
+            box(
+                self.lon_bounds[i],
+                self.lat_bounds[j],
+                self.lon_bounds[i + 1],
+                self.lat_bounds[j + 1],
+            )
+            for i in range(self.nx)
+            for j in range(self.ny)
+        ]
+
+    @cached_property
+    def centers(self) -> gpd.GeoSeries:
+        return gpd.GeoSeries.from_xy(
+            np.repeat(self.lon_range, self.ny),
+            np.tile(self.lat_range, self.nx),
+            crs=self.crs,
+        )
+
+
+MicroHHAnchor = Literal[
+    "center",
+    "lower left",
+    "lower right",
+    "upper left",
+    "upper right",
+    "lower center",
+    "upper center",
+    "center left",
+    "center right",
+]
+
+
+class MicroHHGrid(RegularGrid):
+    """Projected regular grid matching the horizontal MicroHH scalar grid.
+
+    ``lon`` and ``lat`` locate an anchor inside the domain. If ``crs`` is not
+    supplied, the local WGS84 UTM zone is selected automatically.
+    """
+
+    x_offset: float
+    y_offset: float
+    reference_lon: float
+    reference_lat: float
+
+    def __init__(
+        self,
+        xsize: float,
+        ysize: float,
+        itot: int,
+        jtot: int,
+        lon: float,
+        lat: float,
+        anchor: MicroHHAnchor | tuple[float, float] = "center",
+        crs: str | int | pyproj.CRS | None = None,
+        name: str = "MicroHH",
+    ) -> None:
+        if xsize <= 0 or ysize <= 0 or itot <= 0 or jtot <= 0:
+            raise ValueError("MicroHH grid sizes and cell counts must be positive.")
+        if crs is None:
+            matches = query_utm_crs_info(
+                datum_name="WGS 84",
+                area_of_interest=AreaOfInterest(lon, lat, lon, lat),
+            )
+            if not matches:
+                raise ValueError("Could not infer a UTM CRS for the MicroHH domain.")
+            crs = f"EPSG:{matches[0].code}"
+
+        target_crs = pyproj.CRS.from_user_input(crs)
+        if target_crs.is_geographic:
+            raise ValueError("The MicroHH grid CRS must be projected and use metres.")
+        transformer = pyproj.Transformer.from_crs(WGS84, target_crs, always_xy=True)
+        reference_x, reference_y = transformer.transform(lon, lat)
+
+        anchor_offsets: dict[str, tuple[float, float]] = {
+            "center": (xsize / 2, ysize / 2),
+            "lower left": (0, 0),
+            "lower right": (xsize, 0),
+            "upper left": (0, ysize),
+            "upper right": (xsize, ysize),
+            "lower center": (xsize / 2, 0),
+            "upper center": (xsize / 2, ysize),
+            "center left": (0, ysize / 2),
+            "center right": (xsize, ysize / 2),
+        }
+        if isinstance(anchor, tuple):
+            anchor_x, anchor_y = anchor
+        else:
+            try:
+                anchor_x, anchor_y = anchor_offsets[anchor]
+            except KeyError as exc:
+                raise ValueError(f"Unknown MicroHH grid anchor {anchor!r}.") from exc
+
+        self.x_offset = reference_x - anchor_x
+        self.y_offset = reference_y - anchor_y
+        self.reference_lon = lon
+        self.reference_lat = lat
+
+        super().__init__(
+            xmin=self.x_offset,
+            ymin=self.y_offset,
+            nx=itot,
+            ny=jtot,
+            dx=xsize / itot,
+            dy=ysize / jtot,
+            name=name,
+            crs=target_crs,
+        )
+
+    @property
+    def x(self) -> np.ndarray:
+        """MicroHH-local scalar-cell x coordinates."""
+        return self.lon_range - self.x_offset
+
+    @property
+    def y(self) -> np.ndarray:
+        """MicroHH-local scalar-cell y coordinates."""
+        return self.lat_range - self.y_offset
+
+    @property
+    def bbox_wgs84(self) -> BoundingBox:
+        """``(west, south, east, north)`` box in WGS84 covering the whole domain.
+
+        The projected domain is not aligned with longitude and latitude, so the
+        box is computed from the transformed outline of the domain. It can be
+        given as ``bbox`` to the inventory readers to crop them to the domain.
+        """
+        outline = gpd.GeoSeries(
+            [
+                box(self.xmin, self.ymin, self.xmax, self.ymax).segmentize(
+                    max(self.dx, self.dy)
+                )
+            ],
+            crs=self.crs,
+        ).to_crs(WGS84)
+        west, south, east, north = outline.total_bounds
+        return float(west), float(south), float(east), float(north)
 
 
 class HexGrid(Grid):
