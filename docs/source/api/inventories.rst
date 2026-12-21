@@ -8,6 +8,9 @@ Inventory Class
 .. autoclass:: emiproc.inventories.Inventory
     :members:
 
+.. autoclass:: emiproc.inventories.point_sources.PointSourceInventory
+    :members: select, scale_plant, factor_of, unscaled
+
 
 Available Inventories 
 ---------------------
