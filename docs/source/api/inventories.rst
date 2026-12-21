@@ -62,5 +62,33 @@ Available Inventories
 .. autoclass:: emiproc.inventories.cams_reg_aq.CAMS_REG_AQ
     :special-members: __init__
 
+.. autoclass:: emiproc.inventories.corso.CorsoInventory
+    :special-members: __init__
+    :members: for_month, get_emission, get_emission_tser, get_profile
+
+.. autoclass:: emiproc.inventories.corso.CorsoEmissions
+    :members:
+
+:py:class:`~emiproc.inventories.corso.CorsoInventory` reads the CORSO
+catalogue as a
+:py:class:`~emiproc.inventories.point_sources.PointSourceInventory`: the
+sources are stored as points in :py:attr:`~emiproc.inventories.Inventory.gdfs`
+in ``kg/y``, one category per CORSO sector, indexed by their catalogue ID, and
+``sources`` describes each of them (plant name, sector, fuel, coordinates).
+Single plants can be scaled to observations::
+
+    from emiproc.inventories.corso import CorsoInventory
+
+    corso = CorsoInventory(corso_path, bbox=(west, south, east, north))
+    corso.scale_plant("<plant name>", observed=9.6e6, energy_mwh=9.8e6)
+    corso.scaling  # what was scaled, with the CO2 intensity in t/MWh
+
+The scaling is always applied to the catalogue values, so calling it again
+replaces it. ``corso.unscaled()`` returns the catalogue values,
+``corso.for_month(date)`` the emissions of one month as yearly rates, and
+``corso.get_emission`` / ``corso.get_profile`` give the per source time series
+including the scaling. :py:class:`~emiproc.inventories.corso.CorsoEmissions`
+remains available as the lower level reader of the CSV files.
+
 .. autoclass:: emiproc.inventories.wetcharts.WetCHARTs
     :special-members: __init__
