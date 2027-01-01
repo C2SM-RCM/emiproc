@@ -2,7 +2,7 @@
 **Python package for processing emission datasets and preparing them for atmospheric transport models.**
 
 [![DOI](https://joss.theoj.org/papers/10.21105/joss.07509/status.svg)](https://doi.org/10.21105/joss.07509)
-[![ReadTheDocs](https://readthedocs.org/projects/emiproc/badge/?version=master)](emiproc.readthedocs.io)
+[![ReadTheDocs](https://readthedocs.org/projects/emiproc/badge/?version=master)](https://emiproc.readthedocs.io)
 
 
 ![Emission Processing Pipeline](docs/source/diagrams/pipeline.drawio.svg)
